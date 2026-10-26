@@ -53,6 +53,7 @@ MODEL_DISPLAY=$(echo "$input" | jq -r '.model.display_name // "unknown"')
 EFFORT_LEVEL=$(echo "$input" | jq -r '.effort.level? | strings' 2>/dev/null)
 FIVE_HOUR_PCT=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage? | numbers' 2>/dev/null)
 SEVEN_DAY_PCT=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage? | numbers' 2>/dev/null)
+SEVEN_DAY_RESET=$(echo "$input" | jq -r '.rate_limits.seven_day.resets_at? | numbers' 2>/dev/null)
 VERSION=$(echo "$input" | jq -r '.version // "?"')
 CURRENT_DIR=$(echo "$input" | jq -r '.workspace.current_dir // "."')
 TOTAL_COST=$(echo "$input" | jq -r '.cost.total_cost_usd // 0')
@@ -240,11 +241,70 @@ LIMITS_SEGMENT=""
 [ -n "$SEVEN_DAY_PCT" ] && LIMITS="${LIMITS:+$LIMITS }$(limit_segment 7d "$SEVEN_DAY_PCT")"
 [ -n "$LIMITS" ] && LIMITS_SEGMENT="  📊 ${LIMITS}"
 
+local_day() {
+    local offset sign hours mins
+    offset=$(date -r "$1" +%z 2>/dev/null || date -d "@$1" +%z 2>/dev/null) || return 1
+    [[ "$offset" =~ ^([+-])([0-9]{2})([0-9]{2})$ ]] || return 1
+    sign=${BASH_REMATCH[1]}
+    hours=$((10#${BASH_REMATCH[2]}))
+    mins=$((10#${BASH_REMATCH[3]}))
+    echo $(( ($1 ${sign} (hours * 3600 + mins * 60)) / 86400 ))
+}
+
+# Daily budget: spread what is left of the weekly limit evenly over the remaining calendar days.
+# The weekly percentage at the start of today is kept in a state file, since the input only has the current value.
+BUDGET_SEGMENT=""
+BUDGET_FILE="$HOME/.claude/statusline-day-budget"
+WEEK_RESET=$(as_int "$SEVEN_DAY_RESET")
+NOW=$(as_int "$(date +%s 2>/dev/null)")
+if [ -n "$SEVEN_DAY_PCT" ] && [ "$WEEK_RESET" -gt "$NOW" ] && [ "$NOW" -gt 0 ]; then
+    TODAY=$(local_day "$NOW")
+    RESET_DAY=$(local_day "$WEEK_RESET")
+    if [ -n "$TODAY" ] && [ -n "$RESET_DAY" ]; then
+        DAYS_LEFT=$((RESET_DAY - TODAY))
+        [ "$DAYS_LEFT" -lt 1 ] && DAYS_LEFT=1
+
+        SAVED_DAY="" SAVED_RESET="" SAVED_PCT=""
+        [ -r "$BUDGET_FILE" ] && IFS='|' read -r SAVED_DAY SAVED_RESET SAVED_PCT < "$BUDGET_FILE"
+        SAVED_RESET=$(as_int "$SAVED_RESET")
+        RESET_DIFF=$((WEEK_RESET - SAVED_RESET))
+        [ "$RESET_DIFF" -lt 0 ] && RESET_DIFF=$((-RESET_DIFF))
+
+        if [ "$SAVED_DAY" = "$TODAY" ] && [ "$RESET_DIFF" -le 3600 ] && [[ "$SAVED_PCT" =~ ^[0-9]*\.?[0-9]+$ ]]; then
+            START_PCT=$SAVED_PCT
+        else
+            WEEK_START_DAY=$(local_day $((WEEK_RESET - 7 * 86400)))
+            if [ "$WEEK_START_DAY" = "$TODAY" ]; then
+                START_PCT=0
+            else
+                START_PCT=$SEVEN_DAY_PCT
+            fi
+            printf '%s|%s|%s\n' "$TODAY" "$WEEK_RESET" "$START_PCT" > "$BUDGET_FILE.$$" 2>/dev/null \
+                && mv -f "$BUDGET_FILE.$$" "$BUDGET_FILE" 2>/dev/null
+        fi
+
+        BUDGET=$(awk -v start="$START_PCT" -v now="$SEVEN_DAY_PCT" -v days="$DAYS_LEFT" 'BEGIN {
+            daily = (100 - start) / days
+            used = now - start
+            if (used < 0) used = 0
+            left = daily - used
+            state = (left < 0) ? "over" : (left <= daily * 0.25 ? "low" : "left")
+            printf "%.1f|%.1f|%s", daily, (left < 0 ? -left : left), state
+        }')
+        IFS='|' read -r DAILY_PCT LEFT_PCT BUDGET_STATE <<< "$BUDGET"
+        case "$BUDGET_STATE" in
+            over) BUDGET_COLOR="$RED" BUDGET_LABEL="over" ;;
+            low) BUDGET_COLOR="$YELLOW" BUDGET_LABEL="left" ;;
+            *) BUDGET_COLOR="$GREEN" BUDGET_LABEL="left" ;;
+        esac
+        BUDGET_SEGMENT="  📅 ${BUDGET_COLOR}${LEFT_PCT}% ${BUDGET_LABEL}${RESET} of ${DAILY_PCT}%"
+    fi
+fi
+
 # Prompt cache countdown: whole minutes until the cached conversation expires.
 # Once cold, the next message re-processes the whole context (↻ tokens) at cache-write cost.
 # Compares expires_at against the clock, so it needs statusLine.refreshInterval to tick while idle.
 CACHE_SEGMENT=""
-NOW=$(as_int "$(date +%s 2>/dev/null)")
 if [ "$CACHE_OBSERVED" = "true" ] && [ "$NOW" -gt 0 ]; then
     CACHE_EXPIRES=$(as_int "$CACHE_EXPIRES")
     CACHE_LEFT=$((CACHE_EXPIRES - NOW))
@@ -275,4 +335,4 @@ if [ "$CACHE_OBSERVED" = "true" ] && [ "$NOW" -gt 0 ]; then
     fi
 fi
 
-echo -e "${BAR_COLOR}${BAR}${RESET} 🧠 ${PCT}% (↓${INPUT_FMT} ↑${OUTPUT_FMT})${CACHE_SEGMENT}${COST_SEGMENT}${LIMITS_SEGMENT}  ⏱️ ${MINS}m${SECS}s  🕐 ${CURRENT_TIME}"
+echo -e "${BAR_COLOR}${BAR}${RESET} 🧠 ${PCT}% (↓${INPUT_FMT} ↑${OUTPUT_FMT})${CACHE_SEGMENT}${COST_SEGMENT}${LIMITS_SEGMENT}${BUDGET_SEGMENT}  ⏱️ ${MINS}m${SECS}s  🕐 ${CURRENT_TIME}"
