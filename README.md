@@ -6,7 +6,7 @@ A custom status line script for [Claude Code](https://docs.anthropic.com/en/docs
 
 ## What it shows
 
-**Line 1:** Model name with effort level, version, working directory, git branch with staged/modified counts
+**Line 1:** Model name with effort level, version, working directory, git branch (or `@` plus the short commit hash when HEAD is detached) with staged/modified counts and added/removed lines
 
 **Line 2:** Color-coded context usage bar, token counts, prompt cache countdown, session cost (API only), subscription usage (5h/7d, Pro/Max only), daily budget, duration, current date/time
 
@@ -31,6 +31,14 @@ It needs Claude Code v2.1.251+ (for the `prompt_cache` input) and `refreshInterv
 ## Requirements
 
 - [jq](https://jqlang.github.io/jq/)
+- git 2.11 or newer, only for the git segment
+
+## Files it writes
+
+- `~/.claude/statusline-day-budget` — the daily budget snapshot described above.
+- `~/.claude/statusline-cache/` — the git state per directory (refreshed every 5 seconds) and the billing type from `~/.claude.json` (refreshed every 60 seconds, so the cost segment can lag a minute after you switch login). Safe to delete at any time.
+
+A normal render starts two processes (`jq` and `date`); everything else is done in the shell or read from those caches.
 
 ## Setup
 

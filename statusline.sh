@@ -1,133 +1,188 @@
 #!/bin/bash
 
-# Remove control characters and escape backslashes to prevent echo -e interpretation.
-sanitize_text() {
-    local text
-    text=$(LC_ALL=C tr -d '\000-\037\177' <<< "$1")
-    printf '%s' "${text//\\/\\\\}"
-}
+GREEN=$'\033[32m'
+YELLOW=$'\033[33m'
+RED=$'\033[31m'
+CYAN=$'\033[36m'
+RESET=$'\033[0m'
+FIELD_SEP=$'\037'
 
-# Format token counts with K suffix if >= 1000
-format_tokens() {
-    local tokens=$1
-    if ! [[ "$tokens" =~ ^[0-9]+$ ]]; then
-        echo "0"
-        return
-    fi
-    if [ "$tokens" -ge 1000 ]; then
-        echo "$((tokens / 1000))k"
+CACHE_DIR="$HOME/.claude/statusline-cache"
+BUDGET_FILE="$HOME/.claude/statusline-day-budget"
+GIT_CACHE_MAX_AGE=5
+BILLING_CACHE_MAX_AGE=60
+PCT_SCALE=10000
+FILENAME_UNSAFE='[^abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]'
+
+# The helpers assign to a named variable instead of printing, which saves a subshell per call.
+to_int() {
+    local val="${2%%.*}"
+    if [[ "$val" =~ ^[0-9]{1,18}$ ]]; then
+        printf -v "$1" '%d' "$((10#$val))"
     else
-        echo "$tokens"
+        printf -v "$1" '0'
     fi
 }
 
-# Check if jq is installed
-if ! command -v jq &> /dev/null; then
+is_int() {
+    [[ "$1" =~ ^[0-9]{1,18}$ ]]
+}
+
+format_tokens() {
+    if [ "$2" -ge 1000 ]; then
+        printf -v "$1" '%dk' "$(($2 / 1000))"
+    else
+        printf -v "$1" '%d' "$2"
+    fi
+}
+
+level_color() {
+    if [ "$2" -ge 90 ]; then
+        printf -v "$1" '%s' "$RED"
+    elif [ "$2" -ge 70 ]; then
+        printf -v "$1" '%s' "$YELLOW"
+    else
+        printf -v "$1" '%s' "$GREEN"
+    fi
+}
+
+pct_to_scaled() {
+    [[ "$2" =~ ^([0-9]{1,6})(\.([0-9]+))?$ ]] || return 1
+    local whole=${BASH_REMATCH[1]} frac="${BASH_REMATCH[3]}0000"
+    printf -v "$1" '%d' "$((10#$whole * PCT_SCALE + 10#${frac:0:4}))"
+}
+
+scaled_to_tenths() {
+    local val=$2 sign=""
+    if [ "$val" -lt 0 ]; then
+        sign="-"
+        val=$((-val))
+    fi
+    val=$(((val + PCT_SCALE / 20) / (PCT_SCALE / 10)))
+    printf -v "$1" '%s%d.%d' "$sign" "$((val / 10))" "$((val % 10))"
+}
+
+utc_offset_at() {
+    date -r "$1" +%z 2>/dev/null || date -d "@$1" +%z 2>/dev/null
+}
+
+local_day() {
+    [[ "$3" =~ ^([+-])([0-9]{2})([0-9]{2})$ ]] || return 1
+    local offset=$((10#${BASH_REMATCH[2]} * 3600 + 10#${BASH_REMATCH[3]} * 60))
+    printf -v "$1" '%d' "$((($2 ${BASH_REMATCH[1]} offset) / 86400))"
+}
+
+is_fresh() {
+    local age=$((NOW - $1))
+    [ "$NOW" -gt 0 ] && [ "$age" -ge 0 ] && [ "$age" -le "$2" ]
+}
+
+write_cache() {
+    [ -d "$CACHE_DIR" ] || mkdir -p "$CACHE_DIR" 2>/dev/null
+    { printf '%s\n' "$2" > "$1"; } 2>/dev/null
+}
+
+write_atomic() {
+    { printf '%s\n' "$2" > "$1.$$" && mv -f "$1.$$" "$1"; } 2>/dev/null
+}
+
+read_git_state() {
+    BRANCH="" STAGED=0 MODIFIED=0 ADDED=0 REMOVED=0
+    local line head_oid="" added removed
+    exec 3< <(GIT_OPTIONAL_LOCKS=0 git -C "$CURRENT_DIR" diff HEAD --numstat 2>/dev/null)
+    while IFS= read -r line; do
+        case "$line" in
+            '# branch.oid '*) head_oid=${line#'# branch.oid '} ;;
+            '# branch.head '*) BRANCH=${line#'# branch.head '} ;;
+            [12u]' '*)
+                [ "${line:2:1}" != "." ] && STAGED=$((STAGED + 1))
+                [ "${line:3:1}" != "." ] && MODIFIED=$((MODIFIED + 1))
+                ;;
+        esac
+    done < <(GIT_OPTIONAL_LOCKS=0 git -C "$CURRENT_DIR" status --porcelain=v2 --branch --untracked-files=no 2>/dev/null)
+    [ "$BRANCH" = "(detached)" ] && BRANCH="@${head_oid:0:7}"
+    while read -r added removed _; do
+        is_int "$added" && ADDED=$((ADDED + 10#$added))
+        is_int "$removed" && REMOVED=$((REMOVED + 10#$removed))
+    done <&3
+    exec 3<&-
+}
+
+if ! command -v jq > /dev/null 2>&1; then
     echo "[statusline: jq not found]"
     exit 0
 fi
 
-# Read JSON input from stdin
-input=$(cat)
+# One jq call for all fields. Every array element yields exactly one value, whatever the input types are.
+DATA=""
+[ -t 0 ] || DATA=$(jq -r '
+    def at(p): try getpath(p / ".") catch null;
+    def text: if type == "string" then explode | map(select(. >= 32 and (. < 127 or . > 159))) | implode else null end;
+    def num: if type == "number" and (isnan | not) then . else null end;
+    def cap: if . < 0 then 0 elif . > 1000000000000000 then 1000000000000000 else . end;
+    def int: num | if . == null then 0 else floor | cap end;
+    def opt(k): num | if . == null then "" else . * k | round | cap end;
+    def usage(k): at("context_window.current_usage." + k) | int;
+    select(type == "object") | [
+        ((at("model.display_name") | text) // "unknown"),
+        ((at("effort.level") | text) // ""),
+        ((at("version") | text) // "?"),
+        ((at("workspace.current_dir") | text) // "."),
+        (at("context_window.used_percentage") | int),
+        (at("cost.total_duration_ms") | int),
+        (usage("input_tokens") + usage("cache_creation_input_tokens") + usage("cache_read_input_tokens")),
+        usage("output_tokens"),
+        (at("cost.total_cost_usd") | num | if . == null then 0 else . * 100 | round | cap end),
+        (at("rate_limits.five_hour.used_percentage") | opt(1)),
+        (at("rate_limits.seven_day.used_percentage") | opt(1)),
+        (at("rate_limits.seven_day.used_percentage") | opt(10000)),
+        (at("rate_limits.seven_day.resets_at") | opt(1)),
+        (at("prompt_cache.caching_observed") == true),
+        (at("prompt_cache.expires_at") | int),
+        ((at("prompt_cache.ttl") | text) // ""),
+        (at("prompt_cache.recache_tokens_if_cold") | int)
+    ] | map(tostring) | join("\u001f")' 2>/dev/null)
 
-# Validate JSON input (reject empty input and invalid JSON)
-if [ -z "${input// /}" ] || ! echo "$input" | jq -e 'type == "object"' >/dev/null 2>&1; then
+if [ -z "$DATA" ]; then
     echo "[statusline: waiting for data]"
     exit 0
 fi
 
-# Helper: ensure a value is a valid integer, default to 0
-as_int() {
-    local val="${1:-0}"
-    # Strip decimal portion and non-numeric chars
-    val="${val%%.*}"
-    if [[ "$val" =~ ^[0-9]+$ ]]; then
-        echo "$val"
-    else
-        echo "0"
-    fi
-}
+IFS=$FIELD_SEP read -r MODEL_DISPLAY EFFORT_LEVEL VERSION CURRENT_DIR PCT DURATION_MS INPUT_TOTAL OUTPUT_TOKENS \
+    COST_CENTS FIVE_HOUR_PCT SEVEN_DAY_PCT SEVEN_DAY_SCALED SEVEN_DAY_RESET \
+    CACHE_OBSERVED CACHE_EXPIRES CACHE_TTL CACHE_RECACHE <<< "$DATA"
 
-# Extract values using jq with null fallbacks
-MODEL_DISPLAY=$(echo "$input" | jq -r '.model.display_name // "unknown"')
-EFFORT_LEVEL=$(echo "$input" | jq -r '.effort.level? | strings' 2>/dev/null)
-FIVE_HOUR_PCT=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage? | numbers' 2>/dev/null)
-SEVEN_DAY_PCT=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage? | numbers' 2>/dev/null)
-SEVEN_DAY_RESET=$(echo "$input" | jq -r '.rate_limits.seven_day.resets_at? | numbers' 2>/dev/null)
-VERSION=$(echo "$input" | jq -r '.version // "?"')
-CURRENT_DIR=$(echo "$input" | jq -r '.workspace.current_dir // "."')
-TOTAL_COST=$(echo "$input" | jq -r '.cost.total_cost_usd // 0')
-USED_PERCENT=$(echo "$input" | jq -r '.context_window.used_percentage // 0')
-DURATION_MS=$(as_int "$(echo "$input" | jq -r '.cost.total_duration_ms // 0')")
+for name in PCT DURATION_MS INPUT_TOTAL OUTPUT_TOKENS COST_CENTS CACHE_EXPIRES CACHE_RECACHE; do
+    to_int "$name" "${!name}"
+done
+is_int "$FIVE_HOUR_PCT" || FIVE_HOUR_PCT=""
+is_int "$SEVEN_DAY_PCT" && is_int "$SEVEN_DAY_SCALED" || SEVEN_DAY_PCT=""
+to_int WEEK_RESET "$SEVEN_DAY_RESET"
 
-# Use current_usage tokens (actual context state) instead of cumulative totals
-# current_usage is null before the first API call in a session
-INPUT_TOKENS=$(as_int "$(echo "$input" | jq -r '.context_window.current_usage.input_tokens // 0')")
-CACHE_CREATE=$(as_int "$(echo "$input" | jq -r '.context_window.current_usage.cache_creation_input_tokens // 0')")
-CACHE_READ=$(as_int "$(echo "$input" | jq -r '.context_window.current_usage.cache_read_input_tokens // 0')")
-OUTPUT_TOKENS=$(as_int "$(echo "$input" | jq -r '.context_window.current_usage.output_tokens // 0')")
+NOW="" NOW_OFFSET="" CURRENT_TIME=""
+IFS='|' read -r NOW NOW_OFFSET CURRENT_TIME <<< "$(date '+%s|%z|%Y%m%d%H%M%S' 2>/dev/null)"
+to_int NOW "$NOW"
+CURRENT_TIME=${CURRENT_TIME//[^0-9]/}
 
-# Prompt cache state as "observed|expires_at|ttl|recache_tokens_if_cold"
-# prompt_cache is absent before the first API response (and before Claude Code v2.1.251)
-CACHE_STATE=$(echo "$input" | jq -r '.prompt_cache // {}
-    | [(.caching_observed // false), (.expires_at // ""), (.ttl // ""), (.recache_tokens_if_cold // "")]
-    | map(tostring) | join("|")' 2>/dev/null)
-IFS='|' read -r CACHE_OBSERVED CACHE_EXPIRES CACHE_TTL CACHE_RECACHE <<< "$CACHE_STATE"
-
-# Format cost
-if [[ "$TOTAL_COST" =~ ^[0-9]*\.?[0-9]+$ ]]; then
-    COST_FORMATTED=$(printf '$%.2f' "$TOTAL_COST")
-else
-    COST_FORMATTED='$0.00'
-fi
-
-# Detect auth mode: when logged in on a subscription, the cost number is misleading.
-# Read ~/.claude.json oauthAccount.billingType — "stripe_subscription" => hide cost.
-IS_SUBSCRIPTION=0
-if [ -r "$HOME/.claude.json" ]; then
-    BILLING_TYPE=$(jq -r '.oauthAccount.billingType // ""' "$HOME/.claude.json" 2>/dev/null)
-    if [[ "$BILLING_TYPE" == *subscription* ]]; then
-        IS_SUBSCRIPTION=1
-    fi
-fi
-
-# Format context percentage (safe integer, clamped to 0-100)
-PCT=$(as_int "$USED_PERCENT")
 [ "$PCT" -gt 100 ] && PCT=100
-[ "$PCT" -lt 0 ] && PCT=0
+level_color BAR_COLOR "$PCT"
+BAR_WIDTH=10
+FILLED=$((PCT * BAR_WIDTH / 100))
+BAR=""
+for ((i = 0; i < BAR_WIDTH; i++)); do
+    if [ "$i" -lt "$FILLED" ]; then
+        BAR+="█"
+    else
+        BAR+="░"
+    fi
+done
 
-# Format duration from cost.total_duration_ms
+format_tokens INPUT_FMT "$INPUT_TOTAL"
+format_tokens OUTPUT_FMT "$OUTPUT_TOKENS"
+
 DURATION_SEC=$((DURATION_MS / 1000))
 MINS=$((DURATION_SEC / 60))
 SECS=$((DURATION_SEC % 60))
-
-# Color thresholds for context usage
-GREEN='\033[32m'
-YELLOW='\033[33m'
-RED='\033[31m'
-CYAN='\033[36m'
-RESET='\033[0m'
-
-if [ "$PCT" -ge 90 ]; then
-    BAR_COLOR="$RED"
-elif [ "$PCT" -ge 70 ]; then
-    BAR_COLOR="$YELLOW"
-else
-    BAR_COLOR="$GREEN"
-fi
-
-# Build progress bar
-BAR_WIDTH=10
-FILLED=$((PCT * BAR_WIDTH / 100))
-EMPTY=$((BAR_WIDTH - FILLED))
-BAR=""
-[ "$FILLED" -gt 0 ] && BAR=$(printf "%${FILLED}s" | tr ' ' '█')
-[ "$EMPTY" -gt 0 ] && BAR="${BAR}$(printf "%${EMPTY}s" | tr ' ' '░')"
-
-# Format token counts
-INPUT_TOTAL=$((INPUT_TOKENS + CACHE_CREATE + CACHE_READ))
-INPUT_FMT=$(format_tokens "$INPUT_TOTAL")
-OUTPUT_FMT=$(format_tokens "$OUTPUT_TOKENS")
 
 # Display path relative to home directory (~/...)
 if [ -n "$CURRENT_DIR" ] && [ "$CURRENT_DIR" != "/" ]; then
@@ -142,53 +197,33 @@ else
     DIR_NAME="/"
 fi
 
-# Git info with caching (refreshes every 5 seconds)
-CACHE_MAX_AGE=5
-
-cache_is_stale() {
-    [ ! -f "$CACHE_FILE" ] && return 0
-    local now file_mtime age
-    now=$(date +%s 2>/dev/null) || return 0
-    file_mtime=$(stat -f %m "$CACHE_FILE" 2>/dev/null || stat -c %Y "$CACHE_FILE" 2>/dev/null) || return 0
-    age=$((now - file_mtime)) 2>/dev/null || return 0
-    [ "$age" -gt "$CACHE_MAX_AGE" ]
-}
-
+# Git state is cached per directory. The cache holds its own timestamp and directory, so reading it needs no
+# process, and a truncated or foreign file simply counts as stale. Branch is the last field: it may contain "|".
 GIT_INFO=""
-GIT_ROOT=""
 if [ -n "$CURRENT_DIR" ] && [ -d "$CURRENT_DIR" ]; then
-    GIT_ROOT=$(git -C "$CURRENT_DIR" rev-parse --show-toplevel 2>/dev/null || echo "")
-fi
+    BRANCH="" STAGED=0 MODIFIED=0 ADDED=0 REMOVED=0
+    GIT_CACHE_KEY=${CURRENT_DIR//$FILENAME_UNSAFE/_}
+    [ "${#GIT_CACHE_KEY}" -gt 200 ] && GIT_CACHE_KEY=${GIT_CACHE_KEY: -200}
+    GIT_CACHE="$CACHE_DIR/git-$GIT_CACHE_KEY"
+    CACHED_AT="" CACHED_DIR=""
+    if [ -r "$GIT_CACHE" ]; then
+        {
+            IFS='|' read -r CACHED_AT STAGED MODIFIED ADDED REMOVED BRANCH
+            IFS= read -r CACHED_DIR
+        } 2>/dev/null < "$GIT_CACHE"
+    fi
+    to_int CACHED_AT "$CACHED_AT"
 
-if [ -n "$GIT_ROOT" ]; then
-    CACHE_KEY=$(printf '%s' "$GIT_ROOT" | cksum | cut -d ' ' -f 1)
-    CACHE_FILE="${TMPDIR:-/tmp}/statusline-git-cache-${CACHE_KEY}"
-
-    if cache_is_stale; then
-        if git -C "$CURRENT_DIR" rev-parse --git-dir > /dev/null 2>&1; then
-            BRANCH=$(git -C "$CURRENT_DIR" branch --show-current 2>/dev/null || echo "")
-            STAGED=$(git -C "$CURRENT_DIR" diff --cached --numstat 2>/dev/null | wc -l | tr -d ' ')
-            MODIFIED=$(git -C "$CURRENT_DIR" diff --numstat 2>/dev/null | wc -l | tr -d ' ')
-            # Total line churn (added|removed) across all uncommitted changes vs HEAD.
-            # Skip binary files, whose numstat columns are "-".
-            DIFFSTAT=$(git -C "$CURRENT_DIR" diff HEAD --numstat 2>/dev/null \
-                | awk '{ if ($1 != "-") a += $1; if ($2 != "-") d += $2 } END { print (a+0) "|" (d+0) }')
-            ADDED=${DIFFSTAT%%|*}
-            REMOVED=${DIFFSTAT##*|}
-            echo "$BRANCH|$STAGED|$MODIFIED|$ADDED|$REMOVED" > "$CACHE_FILE"
-        else
-            echo "||||" > "$CACHE_FILE"
-        fi
+    if [ "$CACHED_DIR" != "$CURRENT_DIR" ] || ! is_fresh "$CACHED_AT" "$GIT_CACHE_MAX_AGE"; then
+        read_git_state
+        write_cache "$GIT_CACHE" "$NOW|$STAGED|$MODIFIED|$ADDED|$REMOVED|$BRANCH"$'\n'"$CURRENT_DIR"
     fi
 
-    if [ -f "$CACHE_FILE" ]; then
-        IFS='|' read -r BRANCH STAGED MODIFIED ADDED REMOVED < "$CACHE_FILE"
-    fi
-
-    STAGED=$(as_int "$STAGED")
-    MODIFIED=$(as_int "$MODIFIED")
-    ADDED=$(as_int "$ADDED")
-    REMOVED=$(as_int "$REMOVED")
+    BRANCH=${BRANCH//[[:cntrl:]]/}
+    to_int STAGED "$STAGED"
+    to_int MODIFIED "$MODIFIED"
+    to_int ADDED "$ADDED"
+    to_int REMOVED "$REMOVED"
 
     if [ -n "$BRANCH" ]; then
         GIT_STATUS=""
@@ -202,101 +237,90 @@ if [ -n "$GIT_ROOT" ]; then
     fi
 fi
 
-# Sanitize text fields
-MODEL_DISPLAY=$(sanitize_text "$MODEL_DISPLAY")
-EFFORT_LEVEL=$(sanitize_text "$EFFORT_LEVEL")
-EFFORT_SEGMENT=""
-[ -n "$EFFORT_LEVEL" ] && EFFORT_SEGMENT=" (${EFFORT_LEVEL})"
-VERSION=$(sanitize_text "$VERSION")
-DIR_NAME=$(sanitize_text "$DIR_NAME")
-
-# Current time for display
-CURRENT_TIME=$(date "+%Y%m%d%H%M%S")
-
-# Line 1: model, version, directory, git
-echo -e "🤖 ${CYAN}${MODEL_DISPLAY}${EFFORT_SEGMENT}${RESET}  🎲 v${VERSION}  📁 ${DIR_NAME}${GIT_INFO}"
-# Line 2: context bar, cost (api only), duration, time
-if [ "$IS_SUBSCRIPTION" -eq 1 ]; then
-    COST_SEGMENT=""
+# Detect auth mode: when logged in on a subscription, the cost number is misleading.
+# Read ~/.claude.json oauthAccount.billingType — "stripe_subscription" => hide cost.
+IS_SUBSCRIPTION=0
+BILLING_CACHE="$CACHE_DIR/billing"
+CACHED_AT="" CACHED_SUBSCRIPTION=""
+[ -r "$BILLING_CACHE" ] && { IFS='|' read -r CACHED_AT CACHED_SUBSCRIPTION; } 2>/dev/null < "$BILLING_CACHE"
+to_int CACHED_AT "$CACHED_AT"
+if [[ "$CACHED_SUBSCRIPTION" =~ ^[01]$ ]] && is_fresh "$CACHED_AT" "$BILLING_CACHE_MAX_AGE"; then
+    IS_SUBSCRIPTION=$CACHED_SUBSCRIPTION
 else
-    COST_SEGMENT="  💰 ${COST_FORMATTED}"
+    if [ -r "$HOME/.claude.json" ]; then
+        BILLING_TYPE=$(jq -r 'try (.oauthAccount.billingType | strings) catch empty' "$HOME/.claude.json" 2>/dev/null)
+        [[ "$BILLING_TYPE" == *subscription* ]] && IS_SUBSCRIPTION=1
+    fi
+    write_cache "$BILLING_CACHE" "$NOW|$IS_SUBSCRIPTION"
 fi
 
-limit_segment() {
-    local label=$1 pct color
-    pct=$(as_int "$(printf '%.0f' "$2" 2>/dev/null)")
-    if [ "$pct" -ge 90 ]; then
-        color="$RED"
-    elif [ "$pct" -ge 70 ]; then
-        color="$YELLOW"
-    else
-        color="$GREEN"
-    fi
-    printf '%s %b%s%%%b' "$label" "$color" "$pct" "$RESET"
-}
+COST_SEGMENT=""
+if [ "$IS_SUBSCRIPTION" -ne 1 ]; then
+    printf -v COST_SEGMENT '  💰 $%d.%02d' "$((COST_CENTS / 100))" "$((COST_CENTS % 100))"
+fi
 
 LIMITS=""
 LIMITS_SEGMENT=""
-[ -n "$FIVE_HOUR_PCT" ] && LIMITS="$(limit_segment 5h "$FIVE_HOUR_PCT")"
-[ -n "$SEVEN_DAY_PCT" ] && LIMITS="${LIMITS:+$LIMITS }$(limit_segment 7d "$SEVEN_DAY_PCT")"
+if [ -n "$FIVE_HOUR_PCT" ]; then
+    level_color LIMIT_COLOR "$FIVE_HOUR_PCT"
+    LIMITS="5h ${LIMIT_COLOR}${FIVE_HOUR_PCT}%${RESET}"
+fi
+if [ -n "$SEVEN_DAY_PCT" ]; then
+    level_color LIMIT_COLOR "$SEVEN_DAY_PCT"
+    LIMITS="${LIMITS:+$LIMITS }7d ${LIMIT_COLOR}${SEVEN_DAY_PCT}%${RESET}"
+fi
 [ -n "$LIMITS" ] && LIMITS_SEGMENT="  📊 ${LIMITS}"
-
-local_day() {
-    local offset sign hours mins
-    offset=$(date -r "$1" +%z 2>/dev/null || date -d "@$1" +%z 2>/dev/null) || return 1
-    [[ "$offset" =~ ^([+-])([0-9]{2})([0-9]{2})$ ]] || return 1
-    sign=${BASH_REMATCH[1]}
-    hours=$((10#${BASH_REMATCH[2]}))
-    mins=$((10#${BASH_REMATCH[3]}))
-    echo $(( ($1 ${sign} (hours * 3600 + mins * 60)) / 86400 ))
-}
 
 # Daily budget: spread what is left of the weekly limit evenly over the remaining calendar days.
 # The weekly percentage at the start of today is kept in a state file, since the input only has the current value.
+# Its second line caches the local day number of the reset, which saves a date call on every render.
 BUDGET_SEGMENT=""
-BUDGET_FILE="$HOME/.claude/statusline-day-budget"
-WEEK_RESET=$(as_int "$SEVEN_DAY_RESET")
-NOW=$(as_int "$(date +%s 2>/dev/null)")
-if [ -n "$SEVEN_DAY_PCT" ] && [ "$WEEK_RESET" -gt "$NOW" ] && [ "$NOW" -gt 0 ]; then
-    TODAY=$(local_day "$NOW")
-    RESET_DAY=$(local_day "$WEEK_RESET")
-    if [ -n "$TODAY" ] && [ -n "$RESET_DAY" ]; then
+if [ -n "$SEVEN_DAY_PCT" ] && [ "$NOW" -gt 0 ] && [ "$WEEK_RESET" -gt "$NOW" ] && local_day TODAY "$NOW" "$NOW_OFFSET"; then
+    SAVED_DAY="" SAVED_RESET="" SAVED_PCT="" SAVED_RESET_DAY=""
+    if [ -r "$BUDGET_FILE" ]; then
+        {
+            IFS='|' read -r SAVED_DAY SAVED_RESET SAVED_PCT
+            IFS= read -r SAVED_RESET_DAY
+        } 2>/dev/null < "$BUDGET_FILE"
+    fi
+    to_int SAVED_RESET "$SAVED_RESET"
+    RESET_DIFF=$((WEEK_RESET - SAVED_RESET))
+    [ "$RESET_DIFF" -lt 0 ] && RESET_DIFF=$((-RESET_DIFF))
+
+    SNAPSHOT_VALID=0
+    START_SCALED=0
+    [ "$SAVED_DAY" = "$TODAY" ] && [ "$RESET_DIFF" -le 3600 ] && pct_to_scaled START_SCALED "$SAVED_PCT" && SNAPSHOT_VALID=1
+
+    RESET_DAY=""
+    if [ "$SNAPSHOT_VALID" -eq 1 ] && [ "$RESET_DIFF" -eq 0 ] && is_int "$SAVED_RESET_DAY"; then
+        to_int RESET_DAY "$SAVED_RESET_DAY"
+    elif local_day RESET_DAY "$WEEK_RESET" "$(utc_offset_at "$WEEK_RESET")"; then
+        if [ "$SNAPSHOT_VALID" -ne 1 ]; then
+            START_SCALED=$SEVEN_DAY_SCALED
+            local_day WEEK_START_DAY "$((WEEK_RESET - 7 * 86400))" "$(utc_offset_at "$((WEEK_RESET - 7 * 86400))")" \
+                && [ "$WEEK_START_DAY" = "$TODAY" ] && START_SCALED=0
+        fi
+        printf -v START_PCT '%d.%04d' "$((START_SCALED / PCT_SCALE))" "$((START_SCALED % PCT_SCALE))"
+        write_atomic "$BUDGET_FILE" "$TODAY|$WEEK_RESET|$START_PCT"$'\n'"$RESET_DAY"
+    fi
+
+    if [ -n "$RESET_DAY" ]; then
         DAYS_LEFT=$((RESET_DAY - TODAY))
         [ "$DAYS_LEFT" -lt 1 ] && DAYS_LEFT=1
-
-        SAVED_DAY="" SAVED_RESET="" SAVED_PCT=""
-        [ -r "$BUDGET_FILE" ] && IFS='|' read -r SAVED_DAY SAVED_RESET SAVED_PCT < "$BUDGET_FILE"
-        SAVED_RESET=$(as_int "$SAVED_RESET")
-        RESET_DIFF=$((WEEK_RESET - SAVED_RESET))
-        [ "$RESET_DIFF" -lt 0 ] && RESET_DIFF=$((-RESET_DIFF))
-
-        if [ "$SAVED_DAY" = "$TODAY" ] && [ "$RESET_DIFF" -le 3600 ] && [[ "$SAVED_PCT" =~ ^[0-9]*\.?[0-9]+$ ]]; then
-            START_PCT=$SAVED_PCT
+        DAILY_SCALED=$(((100 * PCT_SCALE - START_SCALED) / DAYS_LEFT))
+        USED_SCALED=$((SEVEN_DAY_SCALED - START_SCALED))
+        [ "$USED_SCALED" -lt 0 ] && USED_SCALED=0
+        LEFT_SCALED=$((DAILY_SCALED - USED_SCALED))
+        if [ "$LEFT_SCALED" -lt 0 ]; then
+            BUDGET_COLOR="$RED" BUDGET_LABEL="over"
+            LEFT_SCALED=$((-LEFT_SCALED))
+        elif [ "$((LEFT_SCALED * 4))" -le "$DAILY_SCALED" ]; then
+            BUDGET_COLOR="$YELLOW" BUDGET_LABEL="left"
         else
-            WEEK_START_DAY=$(local_day $((WEEK_RESET - 7 * 86400)))
-            if [ "$WEEK_START_DAY" = "$TODAY" ]; then
-                START_PCT=0
-            else
-                START_PCT=$SEVEN_DAY_PCT
-            fi
-            printf '%s|%s|%s\n' "$TODAY" "$WEEK_RESET" "$START_PCT" > "$BUDGET_FILE.$$" 2>/dev/null \
-                && mv -f "$BUDGET_FILE.$$" "$BUDGET_FILE" 2>/dev/null
+            BUDGET_COLOR="$GREEN" BUDGET_LABEL="left"
         fi
-
-        BUDGET=$(awk -v start="$START_PCT" -v now="$SEVEN_DAY_PCT" -v days="$DAYS_LEFT" 'BEGIN {
-            daily = (100 - start) / days
-            used = now - start
-            if (used < 0) used = 0
-            left = daily - used
-            state = (left < 0) ? "over" : (left <= daily * 0.25 ? "low" : "left")
-            printf "%.1f|%.1f|%s", daily, (left < 0 ? -left : left), state
-        }')
-        IFS='|' read -r DAILY_PCT LEFT_PCT BUDGET_STATE <<< "$BUDGET"
-        case "$BUDGET_STATE" in
-            over) BUDGET_COLOR="$RED" BUDGET_LABEL="over" ;;
-            low) BUDGET_COLOR="$YELLOW" BUDGET_LABEL="left" ;;
-            *) BUDGET_COLOR="$GREEN" BUDGET_LABEL="left" ;;
-        esac
+        scaled_to_tenths DAILY_PCT "$DAILY_SCALED"
+        scaled_to_tenths LEFT_PCT "$LEFT_SCALED"
         BUDGET_SEGMENT="  📅 ${BUDGET_COLOR}${LEFT_PCT}% ${BUDGET_LABEL}${RESET} of ${DAILY_PCT}%"
     fi
 fi
@@ -306,7 +330,6 @@ fi
 # Compares expires_at against the clock, so it needs statusLine.refreshInterval to tick while idle.
 CACHE_SEGMENT=""
 if [ "$CACHE_OBSERVED" = "true" ] && [ "$NOW" -gt 0 ]; then
-    CACHE_EXPIRES=$(as_int "$CACHE_EXPIRES")
     CACHE_LEFT=$((CACHE_EXPIRES - NOW))
     if [ "$CACHE_EXPIRES" -gt 0 ] && [ "$CACHE_LEFT" -gt 0 ]; then
         if [ "$CACHE_TTL" = "5m" ]; then
@@ -329,10 +352,19 @@ if [ "$CACHE_OBSERVED" = "true" ] && [ "$NOW" -gt 0 ]; then
         fi
         CACHE_SEGMENT="  🔥 ${CACHE_COLOR}${CACHE_LEFT_FMT}${RESET}"
     else
-        CACHE_RECACHE=$(as_int "$CACHE_RECACHE")
         CACHE_SEGMENT="  🧊 ${CYAN}cold${RESET}"
-        [ "$CACHE_RECACHE" -gt 0 ] && CACHE_SEGMENT="${CACHE_SEGMENT} ↻$(format_tokens "$CACHE_RECACHE")"
+        if [ "$CACHE_RECACHE" -gt 0 ]; then
+            format_tokens CACHE_RECACHE_FMT "$CACHE_RECACHE"
+            CACHE_SEGMENT="${CACHE_SEGMENT} ↻${CACHE_RECACHE_FMT}"
+        fi
     fi
 fi
 
-echo -e "${BAR_COLOR}${BAR}${RESET} 🧠 ${PCT}% (↓${INPUT_FMT} ↑${OUTPUT_FMT})${CACHE_SEGMENT}${COST_SEGMENT}${LIMITS_SEGMENT}${BUDGET_SEGMENT}  ⏱️ ${MINS}m${SECS}s  🕐 ${CURRENT_TIME}"
+EFFORT_SEGMENT=""
+[ -n "$EFFORT_LEVEL" ] && EFFORT_SEGMENT=" (${EFFORT_LEVEL})"
+
+# Line 1: model, version, directory, git
+# Line 2: context bar, cost (api only), duration, time
+printf '%s\n%s\n' \
+    "🤖 ${CYAN}${MODEL_DISPLAY}${EFFORT_SEGMENT}${RESET}  🎲 v${VERSION}  📁 ${DIR_NAME}${GIT_INFO}" \
+    "${BAR_COLOR}${BAR}${RESET} 🧠 ${PCT}% (↓${INPUT_FMT} ↑${OUTPUT_FMT})${CACHE_SEGMENT}${COST_SEGMENT}${LIMITS_SEGMENT}${BUDGET_SEGMENT}  ⏱️ ${MINS}m${SECS}s  🕐 ${CURRENT_TIME}"
