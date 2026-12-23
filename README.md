@@ -8,7 +8,7 @@ A custom status line script for [Claude Code](https://docs.anthropic.com/en/docs
 
 **Line 1:** Model name with effort level, version, working directory, git branch (or `@` plus the short commit hash when HEAD is detached) with staged/modified counts and added/removed lines
 
-**Line 2:** Color-coded context usage bar, token counts, prompt cache countdown, session cost (API only), subscription usage (5h/7d, Pro/Max only), daily budget, duration, current date/time
+**Line 2:** Color-coded context usage bar, token counts, prompt cache countdown, session cost (API only), subscription usage left (5h/7d, each shown only when Claude Code reports it), daily budget, duration, current date/time
 
 ### Daily budget
 

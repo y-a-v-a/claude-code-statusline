@@ -263,13 +263,15 @@ LIMITS=""
 LIMITS_SEGMENT=""
 if [ -n "$FIVE_HOUR_PCT" ]; then
     level_color LIMIT_COLOR "$FIVE_HOUR_PCT"
-    LIMITS="5h ${LIMIT_COLOR}${FIVE_HOUR_PCT}%${RESET}"
+    FIVE_HOUR_LEFT=$((FIVE_HOUR_PCT > 100 ? 0 : 100 - FIVE_HOUR_PCT))
+    LIMITS="5h ${LIMIT_COLOR}${FIVE_HOUR_LEFT}%${RESET}"
 fi
 if [ -n "$SEVEN_DAY_PCT" ]; then
     level_color LIMIT_COLOR "$SEVEN_DAY_PCT"
-    LIMITS="${LIMITS:+$LIMITS }7d ${LIMIT_COLOR}${SEVEN_DAY_PCT}%${RESET}"
+    SEVEN_DAY_LEFT=$((SEVEN_DAY_PCT > 100 ? 0 : 100 - SEVEN_DAY_PCT))
+    LIMITS="${LIMITS:+$LIMITS }7d ${LIMIT_COLOR}${SEVEN_DAY_LEFT}%${RESET}"
 fi
-[ -n "$LIMITS" ] && LIMITS_SEGMENT="  📊 ${LIMITS}"
+[ -n "$LIMITS" ] && LIMITS_SEGMENT="  📊 ${LIMITS} left"
 
 # Daily budget: spread what is left of the weekly limit evenly over the remaining calendar days.
 # The weekly percentage at the start of today is kept in a state file, since the input only has the current value.
